@@ -11,7 +11,7 @@
 # printf/mkdir to build the situation, then one run of the script, then a line of
 # checks. Every check prints one line -- "ok  <what it proves>" or "FAIL <what it
 # proves>" with the reason under it. Nothing is written outside the temp folder, and the
-# previous case's folder is deleted by the next t. So a full pass is ~150 ok lines and no
+# previous case's folder is deleted by the next t. So a full pass is ~178 ok lines and no
 # FAIL lines; the names are written to be read on their own, because each one is a
 # sentence about behaviour rather than about code.
 #
@@ -535,6 +535,128 @@ check_nomatch "no walk complained about its expression" "$out" "expected an expr
 check_match   "the audit walk ran and found the pair"   "$out" "+ rm --"
 check_match   "the rename walk ran too"                 "$out" "+ mv --"
 check_rc      "and the preview ends cleanly"            "$rc" "0"
+
+# 42. -p folds every character outside the rules, and a run of them folds once. The two
+# names here are the whole rule: "foo (1).txt" holds three rejected characters in two
+# runs, and my__file.txt holds two underscores that the name brought with it -- those
+# have to survive, because renaming them would mean renaming a name that already
+# conforms, which is work nobody asked for and the one thing a collapsing fold is
+# tempted to do too broadly.
+# The name keeps an underscore before the extension: the dot is inside the rules, so the
+# fold on ")" has nowhere to go but next to it. foo__1_.txt is what a fold that did not
+# collapse the runs would leave, which is why it is the name checked for absence.
+t
+printf 'p1\n' > "foo (1).txt"
+printf 'p2\n' > my__file.txt
+quiet -p "foo (1).txt" my__file.txt
+check_yes "a run of rejected characters folds to one underscore" foo_1_.txt
+check_no  "not one underscore per character"                     "foo__1_.txt"
+check_no  "the source name is gone"                              "foo (1).txt"
+check_yes "underscores the name already held are left alone"     my__file.txt
+
+# 43. -r -p has to look at names holding no space at all. The walk carried -name '* *'
+# as an optimisation, so a rule wider than the space with that filter still in place
+# makes every bracketed name invisible: the run renames the one name that holds a space,
+# reports success, and leaves the rest exactly as they were. Nothing fails loudly, so
+# the name with no space is the first thing checked.
+t
+mkdir -p "d(1)"
+printf 'g1\n' > "d(1)/x!y.txt"
+printf 'g2\n' > "spaced one.txt"
+quiet -r -p .
+check_yes "a name with no space in it was folded too" "d_1_/x_y.txt"
+check_no  "the bracketed folder was folded"           "d(1)"
+check_yes "and the spaced name still folded"          "spaced_one.txt"
+
+# 44. -p on its own reads an accented letter as one more rejected character. Here é, the
+# space and the ( are three consecutive characters outside the rules, so they fold to a
+# single underscore and the letter is gone from the name. That is documented behaviour,
+# and it belongs in the suite because it is why the order inside conform_name is not
+# free: sweep the class first and no -a can bring the letter back.
+t
+printf 'o1\n' > "Café (2024).txt"
+quiet -p "Café (2024).txt"
+check_yes "the accent folds away with the run around it" "Caf_2024_.txt"
+check_no  "the accented name is gone"                    "Café (2024).txt"
+
+# 45. -a before -p keeps the letter, because the table folds é to e while the character
+# still means something and only then does the class sweep run. Given together is the
+# pair people will actually use, so the order earns its own case.
+t
+printf 'o2\n' > "Café (2024).txt"
+quiet -a -p "Café (2024).txt"
+check_yes "the letters fold before the class does" "Cafe_2024_.txt"
+check_no  "the accented name is gone"              "Café (2024).txt"
+
+# 44 and 45 are one rule seen twice on purpose: the same source name, the two flags
+# apart, two different names out. A case that only tested -a -p would pass green even if
+# -p alone had been made to fold letters first.
+
+# 46. folding many characters onto one character makes new clashes, and the rule against
+# overwriting still holds. report!.txt wants report_.txt, which is already taken. The
+# pair is built on ! rather than ? because Windows refuses a name holding ?, and these
+# checks have to run on the folder the tests happen to be on.
+t
+printf 'X\n' > report_.txt
+printf 'Y\n' > "report!.txt"
+out="$("$S" -p "report!.txt" 2>&1)"
+check_match "folding onto a taken name is reported" "$out" "already exists"
+check_says  "the name already there was not touched" report_.txt "X"
+check_yes   "the source is still where it was"      "report!.txt"
+check_no    "and no numbered name appeared"         report__1.txt
+
+# 47. -s answers about a name that is not there. Every other option begins by checking
+# that the path exists, so before -s there was no way to ask what a name would become
+# without first creating the file -- the one thing not to do to a data folder while
+# trying rules out.
+t
+out="$("$S" -p -s "Report (2024)! Q3.txt" 2>&1)"
+check_match "the name is answered"          "$out" "Report (2024)! Q3.txt -> Report_2024_Q3.txt"
+check_no    "and no file was made to ask it" "Report (2024)! Q3.txt"
+out="$("$S" -p -s "already_clean.txt" 2>&1)"
+check_match "a conforming name shows both sides" "$out" "already_clean.txt -> already_clean.txt"
+out="$("$S" -s "a b.txt" 2>&1)"
+check_match "with no fold it is the space only"  "$out" "a b.txt -> a_b.txt"
+
+# 48. -s and a real run must not be two implementations of the rule. One function holds
+# it and both call it, so asking for the name and then doing the rename has to land on
+# that name. This is the case that would catch the drift; a preview that disagreed would
+# go on printing confident answers forever, because nothing else ever compares the two.
+t
+for n in "My Report (v2)!.txt" "éõ data.txt" "plain.txt"; do
+    printf 'z\n' > "$n"
+    want="$("$S" -a -p -s "$n")"
+    want="${want#* -> }"
+    quiet -a -p "$n"
+    check_yes "$(printf '%s came out as %s' "$n" "$want")" "$want"
+done
+
+# 49. the class must never be read as a pattern. In a substitution the left side is a
+# pattern, so an unquoted * folds the whole name and an unquoted ? folds one character
+# of it -- both of which look like the rule working on every name that has neither
+# character in it. These names cannot be created on a Windows filesystem either, which
+# is the second reason to test them through -s rather than through a file.
+t
+out="$("$S" -p -s 'a*b' 2>&1)"
+check_match "a star folds to one underscore, not to the whole name" "$out" "a*b -> a_b"
+out="$("$S" -p -s 'a?b*c[d].txt' 2>&1)"
+check_match "and each of the rest folds to one" "$out" "a?b*c[d].txt -> a_b_c_d_.txt"
+
+# 50. -s prints names, it is not an action: refused beside the three options that act on
+# files, and it writes no log even with -k, which always writes one otherwise.
+t
+out="$("$S" -s -d . 2>&1)"; rc=$?
+check_match "-s and -d are refused" "$out" "not an action"
+check_rc    "as a usage error"      "$rc"  "2"
+out="$("$S" -s -c . 2>&1)"; rc=$?
+check_match "-s and -c are refused" "$out" "not an action"
+out="$("$S" -s --undo run.log 2>&1)"; rc=$?
+check_match "-s and --undo are refused"        "$out" "not an action"
+check_nomatch "before the log is even opened"  "$out" "cannot read the log"
+out="$("$S" -s -k "a b.txt" 2>&1)"; rc=$?
+check_match "-k does not stop it answering"  "$out" "a b.txt -> a_b.txt"
+check_no_glob "and still writes no log"      "conform_naming-*.log"
+check_rc      "cleanly"                      "$rc"  "0"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ $fail -eq 0 ]]

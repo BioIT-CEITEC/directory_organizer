@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 #
 # Rename a file or folder by replacing the spaces in its name with underscores,
-# and, with -a, by folding accented Latin letters to plain ASCII.
+# with -a by folding accented Latin letters to plain ASCII, and with -p by folding
+# every other character the naming rules reject.
 # Only the last component of the path is renamed; the parent path is left alone.
+# With -s nothing is renamed at all: the name that would come out is printed instead,
+# for a name that does not have to exist.
 #
 # Requires bash 4.4+ (local associative arrays, empty arrays under set -u) and GNU
-# findutils/coreutils (find -print0, -printf, sort -z). Only the literal space
-# character is replaced -- tabs, newlines and other whitespace are left untouched.
+# findutils/coreutils (find -print0, -printf, sort -z). Without -p only the literal
+# space character is replaced -- tabs, newlines and other whitespace are left
+# untouched.
 
 set -euo pipefail
+shopt -s extglob              # fold_punct matches a run of characters with "+(...)"
 
 INVOCATION="$*"                # recorded in the log header, before the options go away
 
@@ -16,6 +21,8 @@ DRY_RUN=false
 RECURSIVE=false
 VERBOSE=false
 FOLD_ACCENTS=false
+FOLD_PUNCT=false
+SHOW_ONLY=false
 KEEP_BOTH=false
 AUDIT=false
 COLLAPSE=false
@@ -64,15 +71,28 @@ usage() {
 Usage: conform_naming.sh [options] PATH [PATH ...]
 
 Rename every PATH to conform to the usual naming rules: spaces become underscores,
-with -a accented Latin letters fold to ASCII, and with -k a name clash keeps both
-files instead of skipping one. With -d nothing is renamed: the folders are audited
-for files holding identical bytes under different names.
+with -a accented Latin letters fold to ASCII, with -p so does every other character
+the rules reject, and with -k a name clash keeps both files instead of skipping one.
+With -d nothing is renamed: the folders are audited for files holding identical bytes
+under different names. With -s nothing is renamed either: each PATH is read as a name
+and the name it would become is printed, whether or not such a file exists.
 
 Options:
   -n, --dry-run    Print what would change, rename nothing.
   -r, --recursive  Also rename everything inside each PATH (deepest first).
   -a, --ascii      Also fold accented Latin letters to plain ASCII:
                    é -> e, ř -> r, ß -> ss, æ -> ae. Case is preserved.
+  -p, --punct      Fold every character outside A-Za-z0-9._+-, not just the space.
+                   A run of them gives one underscore, not one each:
+                     Report (2024)! Q3?.txt -> Report_2024_Q3_.txt
+                     foo (1).txt            -> foo_1_.txt
+                   A dot is inside the rules, so a rejected character just before the
+                   extension leaves its underscore there: (1).txt becomes 1_.txt.
+                   Underscores the name already holds are left alone, so a name that
+                   conforms is not renamed on the way. Given -a as well the letters
+                   fold first, so they are not counted among the rejected ones:
+                     Café (2024)  with -p     -> Caf_2024_
+                     Café (2024)  with -a -p  -> Cafe_2024
   -k, --keep-both  Resolve a clash instead of skipping it:
                      same bytes already there  -> one copy kept, the redundant
                                                  source is removed and logged
@@ -108,6 +128,16 @@ Options:
                                         are two different things
                    Every removal is logged as deduped, so --undo brings the name
                    back as a link to the copy kept. Needs -d or -k.
+  -s, --show       Read each PATH as a name to preview instead of as a file: print
+                   what it becomes, and touch nothing. The file need not exist, so the
+                   rules can be tried on a name you do not have yet:
+                     $ conform_naming.sh -a -p -s "Café (2024)"
+                     Café (2024) -> Cafe_2024
+                   Only the last component is read, as in a rename, and nothing is
+                   looked up on disk. -a and -p apply. -n, -r, -v and -k are ignored:
+                   a bare name has no contents to compare, no neighbours to clash
+                   with and no command worth echoing. No log is written. Refused with
+                   -d, -c and --undo, which act on files rather than on names.
       --log FILE   Append every action to FILE. Without it -k and -c log to
                    conform_naming-<timestamp>.log in the current directory. The
                    log must be writable before anything is renamed or removed.
@@ -127,6 +157,8 @@ Examples:
   conform_naming.sh -n "IMG 2024 01.jpg"   preview only, nothing is moved
   conform_naming.sh -r "project one"       contents first, then the folder itself
   conform_naming.sh -a "Café 2024"         Cafe_2024
+  conform_naming.sh -p "foo (1).txt"       foo_1_.txt
+  conform_naming.sh -p -s "a (b).txt"      a (b).txt -> a_b_.txt
   conform_naming.sh -r -n .                preview every spaced name under cwd
   conform_naming.sh -r -n -v .             show the exact commands a real run uses
   conform_naming.sh -r -n -a .             the same, plus accented names
@@ -148,9 +180,11 @@ EOF
 
 # Latin letters folded to plain ASCII: one line per target letter. Edit the
 # table here if a name should read differently (ø -> oe rather than o, say).
-# Anything outside Latin -- Greek, Cyrillic, CJK -- is deliberately not here.
-# Keys are matched literally by ${name/key/value}, so keep them to single
-# letters without glob characters (* ? [ ]).
+# Anything outside Latin -- Greek, Cyrillic, CJK -- is deliberately not here, and
+# neither is any character that is not a letter: those are one class, not one line
+# each, and fold_punct below handles the whole class in a single pass.
+# Keys are matched literally -- fold_accents quotes the pattern -- so a key may hold
+# a glob character such as "?" without it acting as a wildcard.
 FOLD_PAIRS=()
 _fold() {
     local to="$1" letter
@@ -212,8 +246,93 @@ fold_accents() {
     local pair
     FOLDED="$1"
     for pair in "${FOLD_PAIRS[@]}"; do
-        FOLDED="${FOLDED//${pair%=*}/${pair#*=}}"
+        # Quoted on both sides. In the pattern because an unquoted "?" or "*" in a
+        # key would be a glob, and one "*" would therefore replace the whole name;
+        # in the replacement so that a backslash reads as itself.
+        FOLDED="${FOLDED//"${pair%=*}"/"${pair#*=}"}"
     done
+}
+
+# Fold $1 to a naming-safe name and leave the result in FOLDED: every run of
+# characters outside the rules becomes a single underscore. The space is one of those
+# characters, so -p needs no space rule of its own.
+#
+# Collapsing a run to one underscore is deliberate, and what collapses is only the
+# runs the fold itself creates -- three underscores in a row read as a mistake, so
+# "foo (1).txt" should come out as "foo_1_.txt" and not as "foo__1_.txt" -- the dot is
+# inside the class, so the underscore from the ")" has nowhere else to sit. Underscores
+# the name already holds are never inside a run, so a name that already conforms is
+# left exactly as it is: "test__file_1.txt" is the name flush_dir goes out of its way
+# to keep below, and renaming it would be work nobody asked for. A leading or trailing
+# underscore is kept as well -- trimming one would make "report" and "report!" want
+# the same name, which is a clash created out of nothing.
+#
+# Accented letters are outside the class, so -a has to fold first: "Café (2024)" is
+# "Caf_2024_" with -p on its own, é, space and "(" counting as a single run. The class
+# is written the same way here, in the naming-safe note and in the ranking that picks
+# which duplicate survives.
+fold_punct() {
+    FOLDED="${1//+([^A-Za-z0-9._+-])/_}"
+}
+
+# A name that needs no further change. The class is written the same way here and in
+# fold_punct so that the test and the fold cannot disagree about what conforms.
+name_is_safe() { [[ "$1" =~ ^[A-Za-z0-9._+-]+$ ]]; }
+
+# Conform the name $1 and leave it in CONFORMED. This is the whole rule -- the space,
+# the letter table, the character class -- in the only order that works, and it lives
+# in one function so that rename_path and -s cannot drift apart. A preview that
+# worked the name out from a second copy of the rules would agree with nothing the
+# moment either copy was edited, which is the one failure a preview cannot afford:
+# it is read as an answer, not as a guess.
+conform_name() {
+    local name="$1"
+    # Without -p the space is the only character touched, as it always was. With -p
+    # the class sweep below already covers the space, so it is not folded twice. The
+    # letters have to be folded before that sweep, which would otherwise read every
+    # letter the table does not cover as one more rejected character.
+    if ! $FOLD_PUNCT; then
+        name="${name// /_}"
+    fi
+    if $FOLD_ACCENTS; then
+        fold_accents "$name"
+        name="$FOLDED"
+    fi
+    if $FOLD_PUNCT; then
+        fold_punct "$name"
+        name="$FOLDED"
+    fi
+    CONFORMED="$name"
+}
+
+# Print what one name would become, asking nothing of the filesystem. -s is here
+# because the rename path cannot answer a question about a name that is not there: it
+# starts by checking that the path exists, and a name being tried out -- one about to
+# be given to a file, or read off a manifest or a camera -- never is.
+show_name() {
+    local name="$1" base="" new=""
+    # The same trailing-slash handling as rename_path, so "my dir/" reads as that name
+    # rather than as a path whose last component is empty.
+    while [[ "${#name}" -gt 1 && "$name" == */ ]]; do
+        name="${name%/}"
+    done
+    base="${name##*/}"
+    if [[ -z "$base" ]]; then
+        printf 'conform_naming: %s names no file, so there is no name to show\n' "$1" >&2
+        skipped=$((skipped + 1))
+        return 0
+    fi
+    conform_name "$base"
+    new="$CONFORMED"
+    # The arrow always, even when both sides are equal: "a.txt -> a.txt" says the rules
+    # were applied and found nothing to change, which is the answer the question
+    # "what would this name become" deserves. Printing the name alone in that case
+    # would make a conforming name and an unhandled one look the same.
+    printf '%s -> %s\n' "$base" "$new"
+    if $FOLD_ACCENTS && ! name_is_safe "$new"; then
+        printf 'conform_naming: still not naming-safe: %s\n' "$new" >&2
+        notes=$((notes + 1))
+    fi
 }
 
 # Print a command in shell-quoted form. Note %q leaves glob characters bare, so
@@ -405,11 +524,10 @@ rename_path() {
     fi
 
     base="${path##*/}"
-    new="${base// /_}"
-    if $FOLD_ACCENTS; then
-        fold_accents "$new"
-        new="$FOLDED"
-    fi
+    # The rule lives in conform_name, shared with -s so that a preview and a real run
+    # cannot give two different answers for one name.
+    conform_name "$base"
+    new="$CONFORMED"
 
     # "." and ".." name a directory rather than a name to rewrite.
     if [[ "$base" == "." || "$base" == ".." ]]; then
@@ -424,7 +542,7 @@ rename_path() {
 
     # -a exists to reach naming rules, so report names that are still short of
     # them: punctuation, or letters the fold table does not cover.
-    if $FOLD_ACCENTS && [[ ! "$new" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+    if $FOLD_ACCENTS && ! name_is_safe "$new"; then
         printf 'conform_naming: still not naming-safe: %s\n' "$new" >&2
         log_note "$new" "left as is, as far as the fold table could take it"
         notes=$((notes + 1))
@@ -530,8 +648,9 @@ rename_recursive() {
     # Collect the full list before touching anything: renaming entries while
     # find is still reading a directory can make it revisit or miss entries.
     # -name must precede -print0 in the expression, or find prints everything.
-    # With -a the rule depends on the fold table, which find cannot express, so
-    # every entry is listed and each name is judged in rename_path instead.
+    # With -a the rule depends on the fold table and with -p on a character class,
+    # neither of which find can express, so every entry is listed and each name is
+    # judged in rename_path instead.
     # Nothing hidden is entered or renamed: not .git -- renaming a loose object, a
     # ref or a packed copy breaks a repository in silence, the worst kind of failure
     # here -- nor .config, .cache, .bashrc or anything else whose name says it belongs
@@ -550,7 +669,12 @@ rename_recursive() {
     # between '-o' and ')'" -- which is the good outcome: the alternative is a walk
     # that quietly listed everything the group was there to keep out.
     find_args+=(\( -name .git -type d -prune -o -name '.*' -prune \) -o)
-    if ! $FOLD_ACCENTS; then
+    # The space filter is an optimisation, not the rule. Either fold widens the rule
+    # past the space, so it has to be dropped: left in, "-r -p ." would list only the
+    # names that already hold a space and silently pass over every name whose only
+    # fault is a bracket or an accent. Nothing is renamed by listing too much --
+    # rename_path returns quietly when a name is already what it should be.
+    if ! $FOLD_ACCENTS && ! $FOLD_PUNCT; then
         find_args+=(-name '* *')
     fi
     find_args+=(-print0)
@@ -934,9 +1058,11 @@ while [[ $# -gt 0 ]]; do
         -r|--recursive) RECURSIVE=true ;;
         -v|--verbose) VERBOSE=true ;;
         -a|--ascii) FOLD_ACCENTS=true ;;
+        -p|--punct) FOLD_PUNCT=true ;;
         -k|--keep-both) KEEP_BOTH=true ;;
         -d|--duplicate) AUDIT=true ;;
         -c|--collapse) COLLAPSE=true ;;
+        -s|--show) SHOW_ONLY=true ;;
         --log)
             if [[ $# -lt 2 ]]; then
                 printf 'conform_naming: --log needs a file name\n' >&2
@@ -975,6 +1101,17 @@ if [[ -n "$UNDO_FILE" ]]; then
     fi
     if $COLLAPSE; then
         printf 'conform_naming: -c and --undo are two different actions\n' >&2
+        exit 2
+    fi
+fi
+
+# -s answers a question about a name; -d, -c and --undo act on files. Refused for the
+# reason the block above refuses -d with --undo: -s reads its PATHs as names and never
+# looks at what they point at, so paired with an action it would either do the action
+# it was meant to preview or silently decline to do it.
+if $SHOW_ONLY; then
+    if $AUDIT || $COLLAPSE || [[ -n "$UNDO_FILE" ]]; then
+        printf 'conform_naming: -s prints names, it is not an action like -d, -c or --undo\n' >&2
         exit 2
     fi
 fi
@@ -1027,7 +1164,7 @@ fi
 # anything is renamed: an unwritable log must not turn up halfway through a run.
 # A dry run is a preview rather than a record, so it neither writes nor leaves a
 # file behind in the folder being tidied -- redirect its output to keep one.
-if $DRY_RUN || { $AUDIT && ! $COLLAPSE; }; then
+if $SHOW_ONLY || $DRY_RUN || { $AUDIT && ! $COLLAPSE; }; then
     LOG_FILE=""
 else
     if [[ -z "$LOG_FILE" ]] && { $KEEP_BOTH || $COLLAPSE || [[ -n "$UNDO_FILE" ]]; }; then
@@ -1050,6 +1187,13 @@ if [[ -n "$UNDO_FILE" ]]; then
 fi
 
 for target_path in "$@"; do
+    # -s never reaches the filesystem, so the root test below does not apply to it:
+    # that test exists to stop a walk from renaming system directories, and a root
+    # handed to -s is only a name with no name part in it, which show_name reports.
+    if $SHOW_ONLY; then
+        show_name "$target_path"
+        continue
+    fi
     # Only the filesystem root is refused: a recursive walk from there would try
     # to rename system directories. "." is fine -- find never matches "." or
     # "./" itself, so only their contents are renamed.

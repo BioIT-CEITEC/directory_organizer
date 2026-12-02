@@ -3,10 +3,12 @@ set of scripts to help reorganizing a directory according to the CEITEC BioIT gu
 
 ## conform_naming.sh
 
-Renames files and folders to the naming rules: spaces become underscores, and with `-a`
-accented Latin letters fold to plain ASCII. It also settles what happens when two names
-collapse onto one (`-k`), reports files stored twice under different names (`-d`), can
-collapse those to one copy (`-c`), and can put any logged run back afterwards (`--undo`).
+Renames files and folders to the naming rules: spaces become underscores, with `-a`
+accented Latin letters fold to plain ASCII, and with `-p` so does every other character
+the rules reject. It also settles what happens when two names collapse onto one (`-k`),
+reports files stored twice under different names (`-d`), can collapse those to one copy
+(`-c`), and can put any logged run back afterwards (`--undo`). What any of them would do
+to a name can be asked without a file on disk (`-s`).
 
 Only the name itself is rewritten — the folder a file sits in is never changed, so
 `/data/raw data/a file.txt` becomes `/data/raw data/a_file.txt`, not `/data/raw_data/...`.
@@ -20,14 +22,16 @@ Needs bash 4 or newer and GNU `find`/`sort`, so any current Linux is fine.
 ```bash
 chmod +x conform_naming.sh
 
+./conform_naming.sh -p -s "a (b)"  # what a name becomes, no file needed: a (b) -> a_b_
 ./conform_naming.sh -n -r .        # 1. preview every spaced name below the current folder
 ./conform_naming.sh -r .           # 2. apply it
 ./conform_naming.sh -n -r -a .     # the same, also folding accents: é -> e, ř -> r
+./conform_naming.sh -n -r -a -p .  # the same, also folding punctuation: ( ) ! ? -> _
 ./conform_naming.sh -n -r -a -k .  # the same, also resolving clashes: read the note on -k
 ./conform_naming.sh -d -r .        # what is stored twice, and what it costs
 ./conform_naming.sh -n -d -r -c .  # preview collapsing those into one copy each
 
-./test_conform_naming.sh           # 41 cases, 147 checks, all inside temp folders
+./test_conform_naming.sh           # 50 cases, 178 checks, all inside temp folders
 ```
 
 Every option that changes something accepts `-n`, and `-n` is never a bad idea: it
@@ -44,11 +48,13 @@ prints the plan, touches nothing and writes no log.
 | `-n`, `--dry-run` | Print what would change, rename nothing. |
 | `-r`, `--recursive` | Rename everything inside each PATH as well, deepest entries first. |
 | `-a`, `--ascii` | Also fold accented Latin letters to plain ASCII: `é → e`, `ř → r`, `ß → ss`, `æ → ae`. Case is preserved. |
+| `-p`, `--punct` | Fold every character outside `A-Za-z0-9._+-`, not just the space: `Report (2024)! Q3?.txt` → `Report_2024_Q3_.txt`. A run of them gives one underscore, and the underscores a name already holds are left alone. See below. |
 | `-k`, `--keep-both` | Resolve a name clash instead of skipping it, keeping both files. A file that turns out to hold bytes an already-numbered sibling holds is kept as well, and reported. Always writes a log. See below. |
 | `--log FILE` | Where to append that log. Defaults to `conform_naming-<timestamp>.log` in the current directory. |
 | `--undo FILE` | Reverse a logged run instead of renaming: renames move back, and a name dropped as a duplicate is recreated. Takes the log in place of paths. |
 | `-d`, `--duplicate` | Audit instead of renaming: report files in the same folder holding identical bytes, whatever they are called. On its own it changes nothing and writes no log, and exits 1 when it finds any. |
 | `-c`, `--collapse` | Remove those duplicates, keeping one copy of each. With `-d`, collapse what the audit finds; with `-k`, collapse first and rename afterwards. Writes a log, so `--undo` puts the names back. |
+| `-s`, `--show` | Read each PATH as a name to preview and print what it becomes: `a (b).txt` → `a_b_.txt` with `-p`. The file need not exist, nothing is looked up on disk, and no log is written. Refused with `-d`, `-c` and `--undo`, which act on files. See below. |
 | `-v`, `--verbose` | Echo the `find`, `mv` and `rm` commands as they run, shell-quoted. With `-n` they are shown and not executed — and they stand in for the `old -> new` lines, so a verbose preview is a list of the exact commands a real run would use. |
 | `-h`, `--help` | Show the help. |
 
@@ -61,6 +67,8 @@ anything is touched.
 ./conform_naming.sh "a file.txt" "b dir"      # several paths at once
 ./conform_naming.sh -r "project one"          # the contents, then the folder itself
 ./conform_naming.sh -a "Café 2024"            # Cafe_2024
+./conform_naming.sh -p "foo (1).txt"          # foo_1_.txt — a run gives one underscore
+./conform_naming.sh -p -s "Report (2024)!"    # what that name becomes, no file needed
 ./conform_naming.sh -n -r -a -k .             # a full tidy-up, previewed
 ./conform_naming.sh --undo conform_naming-20261127T091402.log   # put that run back
 ./conform_naming.sh -d -r .                   # what is duplicated, and what it costs
@@ -69,6 +77,35 @@ anything is touched.
 ./conform_naming.sh --log tidy.log -r -a -k . # one named log for a run worth keeping
 ./conform_naming.sh -- "-odd name.txt"        # names starting with a dash need --
 ```
+
+### Trying the rules on a name (`-s`)
+
+`-s` prints what a name would become and asks nothing of the filesystem, so it answers
+about a name that does not exist: one you are about to give a file, or one read off a
+manifest or a camera. Every other option needs the path to be there, because a rename
+begins by checking that it is.
+
+```bash
+$ ./conform_naming.sh -s "Café 2024"       # -s alone: the space is all
+Café 2024 -> Café_2024
+$ ./conform_naming.sh -a -s "Café 2024"
+Café 2024 -> Cafe_2024
+$ ./conform_naming.sh -a -p -s "Café (2024)"
+Café (2024) -> Cafe_2024
+$ ./conform_naming.sh -p -s "my__file.txt"
+my__file.txt -> my__file.txt
+```
+
+The arrow is printed even when both sides match, so a name that already conforms and a
+name the rules cannot reach do not look alike. Only the last component is read — a parent
+path is ignored, as in a rename — and `-d`, `-c` and `--undo` are refused, which act on
+files. No log is written. With `-a`, a name still outside `A-Za-z0-9._+-` after folding
+also prints `still not naming-safe` on stderr, exactly as a real run would.
+
+This is not a second copy of the rules: `rename_path` and `show_name` both call one
+function that holds the space rule, the letter table and the character class in the only
+order that works. A preview that disagreed with the real path would be worse than no
+preview, because it is read as an answer rather than as a guess.
 
 ### Behaviour to know about
 
@@ -108,18 +145,39 @@ anything is touched.
   upwards. The PATH you give is renamed too, after its contents.
 - **`.` and `./` are accepted with `-r`** and mean the current folder's contents;
   the folder you are standing in is never renamed. The filesystem root is refused.
-- **Spaces, and with `-a` accented letters, are all it touches.** Tabs, newlines,
-  parentheses and other characters are left alone — deciding those needs a human,
-  not a wildcard.
+- **Without `-p` it touches spaces only**, plus accented letters under `-a`. Tabs,
+  newlines, parentheses and other characters are left alone — deciding those needs a
+  human, not a wildcard. `-p` is that decision written down once, that anything outside
+  `A-Za-z0-9._+-` should read as `_`. It folds tabs and newlines too, which the
+  space-only rule has never touched.
+- **`-p` collapses a run of rejected characters to one underscore**, and only a run it
+  made itself. `foo (1).txt` becomes `foo_1_.txt` rather than `foo__1_.txt` — the dot is
+  inside the rules, so the underscore from `)` keeps its seat in front of the extension —
+  while `my__file.txt` stays exactly as it is: a name that already conforms is not renamed,
+  and `test__file_1.txt` is the name `-c` goes out of its way to keep when it chooses
+  between identical twins. A leading or trailing underscore survives — trimming one
+  would make `report` and `report!` want the same name.
+- **`-a` folds first and `-p` sweeps after it**, in that order and for a reason: accented
+  letters are outside the class, so `-p` on its own reads them as rejected characters.
+  `Café (2024)` is `Caf_2024_` with `-p` alone and `Cafe_2024` with `-a -p`. The same
+  covers any letter the table does not carry — Greek, Cyrillic and CJK pass through `-a`
+  untouched and come out as underscores under `-p`.
 - **`-a` folds Latin letters from a table**, not through `iconv`, so the same name
   gives the same result on any machine. Case is kept, `ß` becomes `ss`, `æ` becomes
-  `ae`. Non-Latin names (Greek, Cyrillic, CJK) pass through unchanged.
+  `ae`. The table is the whole of `-a`: a letter missing from it is passed over, which
+  is the difference between `-a` and `-p` — the table asks per letter, the class asks per
+  character.
 - **`-a` reports what it could not settle.** A name still outside `A-Za-z0-9._+-`
   after folding prints `still not naming-safe: <name>`, is counted at the end, and
-  goes in the log as a `note` line, ready to work through later. The fold table sits in one block near the top of the script,
+  goes in the log as a `note` line, ready to work through later. `-p` is the usual way
+  through that list, and empties it: it folds whatever the table could not reach, so a
+  run with `-p` has nothing left to note. The fold table sits in one block near the top of the script,
   if a letter needs a different reading (`ø → oe` rather than `o`, say).
-- **Folding can create a clash**: `café` and `cafe` want the same name. Whichever is
-  reached second is skipped and reported, never overwritten.
+- **Folding can create a clash**: `café` and `cafe` want the same name, and under `-p` so
+  do `report!` and `report?`, both `report_`. Whichever is reached second is skipped and
+  reported, never overwritten — numbered, if `-k` is given. `-p` finds more of these than
+  `-a` does, because brackets, commas and exclamation marks all land on the same
+  character, so a whole tree is worth previewing with `-n -r -p` once before using it.
 - **A problem does not stop the run.** A missing path, a clash or a refused `mv`
   prints a warning on stderr, adds to the `skipped N` total, leaves a `skipped` line
   in the log with the reason, and continues with the next entry. Renaming therefore
@@ -271,7 +329,7 @@ means `--undo` cannot reverse that entry; rename it by hand.
 ### Tests
 
 ```bash
-./test_conform_naming.sh     # 41 cases, 147 checks, exits nonzero if any fails
+./test_conform_naming.sh     # 50 cases, 178 checks, exits nonzero if any fails
 ```
 
 No dependencies beyond bash and coreutils, and nothing outside a temp folder is touched:
@@ -283,8 +341,15 @@ The cases cover the rules that are easy to break silently — renaming and foldi
 handling with and without `-k`, the log and what `--undo` can put back, the audit's
 grouping (a folder's own files are not contiguous in path order once it holds subfolders),
 collapsing and which copy survives, the hidden-entry rule, and that both `find`
-expressions actually parse. Two habits in the case data are worth keeping if you add to
-it, both learned the hard way:
+expressions actually parse. Cases 42 to 50 cover `-p` and `-s`, picked for the failures
+that stay quiet: a fold collapsing too widely, so a name that already conformed got
+renamed; a walk still filtered on the space, so `-r -p` reports success having folded
+nothing; the two folds running in the order that eats accented letters; `-s` and a real
+run disagreeing because each grew its own copy of the rule; and a character class read as
+a pattern, where one `*` swallows the name it was given. The last is only testable
+through `-s` — `?`, `*` and `[` cannot exist as names on a Windows filesystem, so there is
+no file to hand the rename path. Two habits in the case data are worth keeping if you add
+to it, both learned the hard way:
 
 - **A clash has to be built on purpose.** `"a b.txt"` wants `a_b.txt`, so an existing
   `a_b.txt` is a clash and an existing `report.txt` is not — a fixture built from names
@@ -297,4 +362,6 @@ it, both learned the hard way:
   never exercising a dedupe at all — it took a green suite to hide that one.
 
 Linux only, as the intro says: the walks rely on GNU `find -printf`, which BSD and macOS
-`find` do not have.
+`find` do not have. `-s` is the one part that does not — it runs no external program at
+all, so on any bash 4 without GNU `find` the naming rules can still be checked. (macOS's
+stock bash is 3.2, which the script's own `declare -A` already rules out.)
